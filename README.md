@@ -82,6 +82,53 @@ Benchmarked on Linux x86_64, 100K keys × 100 bytes each:
 
 ## Quick Start
 
+### Embedded Transactions with Savepoints (v2.1)
+
+`MVCCStore` is a synchronous embedded binary key/value store offering
+snapshot-isolation transactions, savepoints and crash-safe batch commits.
+It lives alongside the LSM engine and does not change any existing API.
+
+```python
+from ignisdb import MVCCStore, ConflictError
+
+db = MVCCStore.open('/var/lib/ignisdb/txn')
+
+db.put(b'sample_rate', b'25600')      # plain single-key autocommit writes
+db.put(b'filter_cutoff', b'400')
+
+txn = db.begin()                       # read view of committed state
+base = txn.savepoint('baseline')
+txn.put(b'sample_rate', b'51200')     # staged: visible inside the txn only
+txn.put(b'filter_cutoff', b'900')
+txn.rollback(base)                     # discard an unsuitable experiment
+txn.put(b'sample_rate', b'32000')
+txn.put(b'filter_cutoff', b'500')
+try:
+    txn.commit()                       # whole batch published atomically
+except ConflictError:
+    txn.abort()                        # another writer touched a read/staged key
+```
+
+Guarantees:
+
+- **Snapshot reads**: a transaction sees the committed values present when
+  it opened, including for keys inspected for the first time much later;
+  staged puts/deletes take precedence (read-your-writes).
+- **Savepoints**: any number per transaction; rollback restores the staged
+  state, drops later savepoints, and leaves the transaction editable.
+  Reads already performed remain part of the conflict set; rolled-back
+  writes that were never read do not.
+- **First-committer-wins conflicts**: commit fails wholesale if any key
+  explicitly read or still staged was touched by another successful write
+  (single-key `put`/`delete` included) after the view opened — even if the
+  other write restored the original value, or added then deleted the key.
+- **Atomic durability**: each transaction is one checksummed WAL batch
+  closed by a COMMIT frame. A torn tail leaves no changes; a fully flushed
+  batch whose confirmation was lost still applies as a whole on reopen.
+- **Merge with long-lived views**: `merge()` compacts obsolete versions
+  while retaining every value an open read view can still see, rotates the
+  WAL atomically via a manifest, and survives crashes at every step.
+
 ### Installation
 
 ```bash
@@ -340,6 +387,9 @@ db = await DB.open(
 
 ## Version History
 
+- **v2.1** — `MVCCStore`: snapshot-isolation transactions, savepoints,
+  first-committer-wins conflict detection, crash-safe batch WAL and
+  snapshot merge with long-lived read views
 - **v2.0** — LSM-Tree engine, tiered storage, sorted sets, full-text search
 - **v1.x** — In-memory asyncio KV store with RESP protocol ([v1 branch](../../tree/v1))
 

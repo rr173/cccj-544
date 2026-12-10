@@ -11,6 +11,22 @@ High-performance key-value database with:
 
 from .engine import LSMEngine, DB
 from .server import Server
+from .txn import (
+    MVCCStore,
+    Transaction,
+    Savepoint,
+    ConflictError,
+    SavepointNotFound,
+)
 
-__version__ = "2.0.0"
-__all__ = ["LSMEngine", "DB", "Server"]
+__version__ = "2.1.0"
+__all__ = [
+    "LSMEngine",
+    "DB",
+    "Server",
+    "MVCCStore",
+    "Transaction",
+    "Savepoint",
+    "ConflictError",
+    "SavepointNotFound",
+]
