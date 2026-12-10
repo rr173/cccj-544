@@ -1,0 +1,1 @@
+# IgnisDB v2 has no runtime dependencies.
