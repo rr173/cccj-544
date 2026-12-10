@@ -217,6 +217,74 @@ the tolerant get-or-create `work.branch('jia')` (class style
 `fork`/`new_branch`.  Errors are `BranchNotFound` and the `BranchError`
 family (`BranchExists`).
 
+### Publishing a Branch Back to the Working Library (v2.3)
+
+A directly derived named branch can publish its tuned parameters into the
+working library as one adjudicated, atomic round.  The maintainer first
+**previews** the round: which binary keys have a net change on the
+experiment side, the current value on both sides, and which keys are
+conflicts that need a human decision.  The first round compares both
+sides against the branch-creation values; later rounds compare against
+the values adjudicated by the previous round.
+
+```python
+from ignisdb import MVCCStore, PublishStale, PublishIdConflict
+
+work = MVCCStore.open('/var/lib/ignisdb/work')
+work.put(b'sample_rate', b'25600')
+jia = work.create_branch('jia')
+
+jia.put(b'sample_rate', b'36')        # experiment side tunes the parameter
+work.put(b'sample_rate', b'30')       # the field tunes the working library
+jia.put(b'filter_cutoff', b'500')     # a branch-only change
+
+preview = jia.preview_publish()        # or work.preview_publish('jia')
+for change in preview:
+    print(change.key, change.branch_value, change.work_value, change.conflict)
+# sample_rate:  36 vs 30  conflict=True   (both sides moved, values differ)
+# filter_cutoff: 500 vs 400 conflict=False (only the branch moved)
+
+# Submit the preview with a publish number and a choice for every
+# conflict: 'theirs' adopts the experiment value, 'ours' keeps the
+# working value.  Non-conflicting keys always adopt the experiment value.
+result = work.commit_publish(preview, 'round-7', choices={b'sample_rate': 'theirs'})
+assert work.get(b'sample_rate') == b'36'    # the whole round is visible at once
+assert jia.get(b'sample_rate') == b'36'     # the branch keeps its own values
+```
+
+Guarantees:
+
+- **Conflicts are minimal**: a key needs a human choice only when the
+  working library also moved away from its baseline *and* the two current
+  values differ.  Adds, replacements and deletions all participate, and a
+  missing key is a different state from a present one.
+- **Whole-round validation**: if the experiment side's pending key set or
+  values changed since the preview, if any previewed working-library
+  value changed, or if the branch already has a newer successful round,
+  `commit_publish` raises `PublishStale` and nothing is applied — preview
+  again and resubmit.  Writes to keys outside the preview never block a
+  publish.
+- **Per-key baselines**: every key in the round advances its baselines to
+  the reviewed experiment value and to the working library's result at
+  publish completion — even when every conflict chose to keep the working
+  value.  All other keys keep their baselines, so the next preview only
+  lists what changed since.
+- **Idempotent publish numbers**: resubmitting the same proposal with the
+  same choices returns the original result (even after a restart) and
+  changes nothing; the same number with a different proposal or choices
+  raises `PublishIdConflict`.  Serialize a preview with
+  `preview.to_dict()` / `PublishPreview.from_dict()` to resubmit it after
+  a restart.
+- **Crash atomicity**: the adopted changes, the next-round baselines and
+  the publish-number result are one checksummed WAL batch.  A partially
+  written round never happened; a fully flushed round whose reply was
+  lost applies as a whole.  The publish ledger rides inside merge layers,
+  so merges of either library — even interleaved with read views held
+  open across rounds — keep every confirmed commit and publish intact.
+- `PublishError` is the base of `PublishStale` and `PublishIdConflict`;
+  module-level `ignisdb.preview_publish` / `commit_publish` / `publish`
+  accept an open store or a directory.
+
 ### Installation
 
 ```bash
@@ -475,6 +543,10 @@ db = await DB.open(
 
 ## Version History
 
+- **v2.3** — Branch publishing: preview and adjudicated, atomic publish
+  rounds from a directly derived named branch into its working library,
+  with per-key baselines, conflict choices, idempotent publish numbers
+  and crash-safe round records that survive merges and restarts
 - **v2.2** — Named branches: crash-atomic creation and name-based reopen of
   independent `MVCCStore` forks pinned to a commit point over the whole key
   space, copy-on-write immutable layer sharing with delta merges and

@@ -4,7 +4,7 @@ High-performance key-value database with:
 - Log-Structured Merge Tree storage engine
 - Tiered caching (Hot LRU + Warm mmap + Cold disk)
 - Fixed RAM usage (64-128 MB) regardless of dataset size
-- Unlimited storage capacity
+- Unlimited disk-backed storage
 - Backward compatible RESP protocol server
 """
 
@@ -20,12 +20,22 @@ from .txn import (
     BranchNotFound,
     BranchExists,
     BranchRegistryView,
+    PublishChange,
+    PublishChoice,
+    PublishError,
+    PublishIdConflict,
+    PublishPreview,
+    PublishResult,
+    PublishStale,
     create_branch,
     open_branch,
     list_branches,
+    preview_publish,
+    commit_publish,
+    publish,
 )
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 __all__ = [
     "LSMEngine",
     "DB",
@@ -39,7 +49,17 @@ __all__ = [
     "BranchNotFound",
     "BranchExists",
     "BranchRegistryView",
+    "PublishChange",
+    "PublishChoice",
+    "PublishError",
+    "PublishIdConflict",
+    "PublishPreview",
+    "PublishResult",
+    "PublishStale",
     "create_branch",
     "open_branch",
     "list_branches",
+    "preview_publish",
+    "commit_publish",
+    "publish",
 ]

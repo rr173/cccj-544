@@ -19,6 +19,16 @@ This module provides a synchronous, embedded key/value interface with:
   visible to open read views plus the current head, atomically switching
   WAL and snapshot through a manifest, so confirmed transactions survive
   process crashes even when the crash happens mid-merge.
+* Named branches: independent forks pinned to a commit point over the
+  whole key space, with crash-atomic creation and name-based reopen.
+* Branch publishing: a directly derived named branch can be previewed and
+  published back into its working library as one adjudicated, atomic
+  round.  A preview lists the experiment side's net changes against the
+  round baselines (the branch-creation values for round one), both sides'
+  current values and the conflicts needing a human choice.  Committing
+  with a caller-chosen publish number applies the adopted changes, the
+  next round's baselines and the idempotent publish result as a single
+  WAL batch, so all three always recover together.
 
 Keys and values are non-empty ``bytes``.  Deleted keys are represented
 internally by tombstones and are never visible to users.
@@ -26,10 +36,12 @@ internally by tombstones and are never visible to users.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import struct
 import threading
+import weakref
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,12 +66,21 @@ from typing import Dict, List, Optional, Set, Tuple
 # sequence number, followed by exactly one COMMIT frame with that same
 # sequence.  Recovery only applies batches whose COMMIT frame is intact;
 # a torn final batch leaves no trace.
+#
+# A branch-publish round is one such batch as well: optional PUT/DEL frames
+# for the adopted keys, exactly one PUBLISH frame carrying the round record
+# (branch name, publish id, adjudicated baselines and the idempotent
+# result), and a COMMIT frame.  The working library's data, the next
+# round's comparison baselines and the publish-id result therefore always
+# recover together; a partially written round never happened, and a fully
+# flushed round whose reply was lost still applies as a whole.
 
 FRAME_MAGIC = b"IGTX"
 FRAME_PUT = 1
 FRAME_DEL = 2
 FRAME_COMMIT = 3
 FRAME_SNAP_END = 4
+FRAME_PUBLISH = 5
 
 _HEADER = struct.Struct(">4sBQII")  # magic, type, seq, klen, vlen
 _CRC = struct.Struct(">I")
@@ -86,6 +107,9 @@ REGISTRY_VERSION = 1
 # Crash-injection points honoured by the branch machinery (test only).
 BRANCH_CRASH_ENV = "IGNISDB_CRASH_BRANCH"
 
+# Crash-injection points honoured by the publish machinery (test only).
+PUBLISH_CRASH_ENV = "IGNISDB_CRASH_PUBLISH"
+
 
 class ConflictError(Exception):
     """Raised when a transaction cannot commit due to a concurrent write."""
@@ -105,6 +129,75 @@ class BranchNotFound(BranchError):
 
 class BranchExists(BranchError):
     """Raised when creating a branch whose name already exists."""
+
+
+class PublishError(Exception):
+    """Base class for branch-publish failures."""
+
+
+class PublishStale(PublishError):
+    """The preview no longer matches current state; preview again.
+
+    Raised when the experiment side's pending key set or values changed,
+    when any previewed working-library value changed, or when the branch
+    already has a newer successful publish round.  The whole round is
+    rejected; the maintainer may preview again and resubmit.
+    """
+
+
+class PublishIdConflict(PublishError):
+    """A successful publish id was resubmitted with a different proposal.
+
+    Resending the exact same preview with the same choices returns the
+    original result; the same id with a different proposal or different
+    choices is explicitly rejected.
+    """
+
+
+# Adjudication choices for conflicting keys in a publish round.
+PUBLISH_THEIRS = "theirs"  # adopt the experiment (branch) value
+PUBLISH_OURS = "ours"      # keep the working-library value
+
+
+class PublishChoice:
+    """Named constants for per-conflict publish choices."""
+
+    THEIRS = PUBLISH_THEIRS
+    OURS = PUBLISH_OURS
+    ADOPT = PUBLISH_THEIRS
+    KEEP = PUBLISH_OURS
+
+
+_THEIRS_ALIASES = {"theirs", "branch", "experiment", "trial", "adopt", "take"}
+_OURS_ALIASES = {"ours", "work", "working", "keep", "retain", "stay"}
+
+
+def _normalize_choice(value: object) -> str:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _THEIRS_ALIASES:
+            return PUBLISH_THEIRS
+        if lowered in _OURS_ALIASES:
+            return PUBLISH_OURS
+    raise ValueError(
+        f"unknown publish choice {value!r}; use 'theirs' (adopt the "
+        "experiment value) or 'ours' (keep the working value)"
+    )
+
+
+def validate_publish_id(publish_id: object) -> str:
+    """Validate a caller-supplied publish number and return it as a str."""
+    if isinstance(publish_id, bool):
+        raise TypeError("publish id must be a str or int")
+    if isinstance(publish_id, int):
+        publish_id = str(publish_id)
+    if not isinstance(publish_id, str):
+        raise TypeError("publish id must be a str or int")
+    if not publish_id:
+        raise ValueError("publish id must be non-empty")
+    if len(publish_id.encode("utf-8")) > 200:
+        raise ValueError("publish id is too long (max 200 UTF-8 bytes)")
+    return publish_id
 
 
 def validate_branch_name(name: object) -> str:
@@ -202,14 +295,14 @@ def _iter_frames(path: Path):
 def _iter_committed_batches(path: Path):
     """Yield ``(seq, [(kind, key, value), ...])`` for complete batches.
 
-    A batch is a run of PUT/DEL frames sharing one sequence followed by a
-    COMMIT frame at that sequence.  Frames from a torn batch are dropped
+    A batch is a run of PUT/DEL/PUBLISH frames sharing one sequence followed
+    by a COMMIT frame at that sequence.  Frames from a torn batch are dropped
     when the next valid commit boundary cannot be reconciled with them.
     """
     batch: List[Tuple[int, bytes, bytes]] = []
     batch_seq: Optional[int] = None
     for kind, seq, key, value in _iter_frames(path):
-        if kind in (FRAME_PUT, FRAME_DEL):
+        if kind in (FRAME_PUT, FRAME_DEL, FRAME_PUBLISH):
             if batch_seq is not None and seq != batch_seq:
                 # Sequence change without a commit: previous run was torn.
                 batch = []
@@ -252,7 +345,7 @@ def _iter_committed_bytes(data: bytes):
         )
         if zlib.crc32(bytes(view[pos : end - _CRC.size])) & 0xFFFFFFFF != stored_crc:
             return
-        if kind in (FRAME_PUT, FRAME_DEL):
+        if kind in (FRAME_PUT, FRAME_DEL, FRAME_PUBLISH):
             if batch_seq is not None and seq != batch_seq:
                 batch = []
             batch_seq = seq
@@ -305,7 +398,7 @@ def _scan_committed_wal(path: Path) -> Tuple[List[Tuple[int, List[Tuple[int, byt
             if zlib.crc32(head + key + value) & 0xFFFFFFFF != stored_crc:
                 break
             frame_end = f.tell()
-            if kind in (FRAME_PUT, FRAME_DEL):
+            if kind in (FRAME_PUT, FRAME_DEL, FRAME_PUBLISH):
                 if batch_seq is not None and seq != batch_seq:
                     batch = []
                 batch_seq = seq
@@ -335,6 +428,16 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _read_json_quiet(path: Path) -> Optional[dict]:
+    """Read a JSON object, returning None if missing or unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +515,355 @@ class BranchRegistryView:
 
     def __repr__(self) -> str:
         return f"BranchRegistryView({self.names()!r})"
+
+
+# ---------------------------------------------------------------------------
+# Branch publishing: previews, results and the durable publish ledger
+# ---------------------------------------------------------------------------
+
+def _b64(value: Optional[bytes]) -> Optional[str]:
+    if value is None:
+        return None
+    return base64.b64encode(value).decode("ascii")
+
+
+def _unb64(text: Optional[str]) -> Optional[bytes]:
+    if text is None:
+        return None
+    return base64.b64decode(text.encode("ascii"))
+
+
+@dataclass(frozen=True)
+class PublishChange:
+    """One key's previewed change in a publish round.
+
+    ``None`` values mean the key is missing on that side; missing and
+    present are distinct states.  ``conflict`` is set only when the working
+    library also has a net change for the key *and* the two current values
+    differ, so a human choice is required.
+    """
+
+    key: bytes
+    branch_baseline: Optional[bytes]   # experiment-side comparison base
+    work_baseline: Optional[bytes]     # working-library comparison base
+    branch_value: Optional[bytes]      # current experiment value
+    work_value: Optional[bytes]        # current working-library value
+    conflict: bool
+
+    @property
+    def kind(self) -> str:
+        """'add', 'replace' or 'delete' from the experiment side's view."""
+        if self.branch_value is None:
+            return "delete"
+        if self.branch_baseline is None:
+            return "add"
+        return "replace"
+
+
+class PublishPreview:
+    """A computed publish round: net experiment changes and conflicts.
+
+    The preview is the proposal that :meth:`MVCCStore.commit_publish`
+    validates and applies.  It is immutable; serialize it with
+    :meth:`to_dict` (and rebuild with :meth:`from_dict`) to resubmit an
+    identical proposal after a process restart.
+    """
+
+    __slots__ = ("branch", "base_round", "changes", "_branch_store", "_parent_dir")
+
+    def __init__(
+        self,
+        branch: str,
+        base_round: int,
+        changes: Dict[bytes, PublishChange],
+        _branch_store: "Optional[MVCCStore]" = None,
+        _parent_dir: Optional[str] = None,
+    ):
+        self.branch = branch
+        self.base_round = base_round
+        self.changes = changes
+        self._branch_store = _branch_store
+        self._parent_dir = _parent_dir
+
+    @property
+    def keys(self) -> List[bytes]:
+        """Keys with a net experiment-side change, sorted."""
+        return list(self.changes)
+
+    @property
+    def conflicts(self) -> List[bytes]:
+        """Keys needing a human choice at commit time."""
+        return [key for key, change in self.changes.items() if change.conflict]
+
+    def __len__(self) -> int:
+        return len(self.changes)
+
+    def __bool__(self) -> bool:
+        return bool(self.changes)
+
+    def __iter__(self):
+        return iter(self.changes.values())
+
+    def __repr__(self) -> str:
+        return (
+            f"PublishPreview(branch={self.branch!r}, "
+            f"base_round={self.base_round}, keys={len(self.changes)}, "
+            f"conflicts={len(self.conflicts)})"
+        )
+
+    def _proposal(self) -> Dict[bytes, Tuple[Optional[bytes], Optional[bytes]]]:
+        """The identity of this proposal: key -> (branch value, work value)."""
+        return {
+            key: (change.branch_value, change.work_value)
+            for key, change in self.changes.items()
+        }
+
+    def to_dict(self) -> dict:
+        """A JSON-able snapshot of this proposal for later resubmission."""
+        return {
+            "branch": self.branch,
+            "base_round": self.base_round,
+            "parent_dir": self._parent_dir,
+            "changes": [
+                [
+                    _b64(key),
+                    _b64(change.branch_baseline),
+                    _b64(change.work_baseline),
+                    _b64(change.branch_value),
+                    _b64(change.work_value),
+                    change.conflict,
+                ]
+                for key, change in self.changes.items()
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, doc: dict) -> "PublishPreview":
+        changes: Dict[bytes, PublishChange] = {}
+        for item in doc.get("changes", []):
+            key = _unb64(item[0])
+            changes[key] = PublishChange(
+                key=key,
+                branch_baseline=_unb64(item[1]),
+                work_baseline=_unb64(item[2]),
+                branch_value=_unb64(item[3]),
+                work_value=_unb64(item[4]),
+                conflict=bool(item[5]),
+            )
+        return cls(
+            branch=doc["branch"],
+            base_round=int(doc["base_round"]),
+            changes=changes,
+            _parent_dir=doc.get("parent_dir"),
+        )
+
+
+@dataclass
+class PublishResult:
+    """The adjudicated outcome of one successful publish round."""
+
+    branch: str
+    publish_id: str
+    round: int
+    # Every key of the round mapped to its working-library result
+    # (None = the key is absent there after the round).
+    applied: Dict[bytes, Optional[bytes]]
+    # Normalized per-conflict choices that were adjudicated.
+    choices: Dict[bytes, str]
+
+    @property
+    def keys(self) -> List[bytes]:
+        return list(self.applied)
+
+
+class _BranchPublishState:
+    """Durable per-branch publish ledger entry."""
+
+    __slots__ = ("round", "baselines", "ids")
+
+    def __init__(self) -> None:
+        # Number of successful rounds adjudicated for this branch.
+        self.round = 0
+        # key -> (experiment baseline, working baseline), advanced by every
+        # round that included the key; keys absent here still compare
+        # against the branch-creation value.
+        self.baselines: Dict[bytes, Tuple[Optional[bytes], Optional[bytes]]] = {}
+        # publish id -> round record (proposal, choices, result).
+        self.ids: Dict[str, dict] = {}
+
+
+def _round_record_to_json(record: dict) -> dict:
+    return {
+        "type": "round",
+        "branch": record["branch"],
+        "id": record["id"],
+        "round": record["round"],
+        "proposal": [
+            [_b64(key), _b64(branch_value), _b64(work_value)]
+            for key, (branch_value, work_value) in sorted(record["proposal"].items())
+        ],
+        "choices": {
+            _b64(key): choice for key, choice in sorted(record["choices"].items())
+        },
+        "applied": [
+            [_b64(key), _b64(value)] for key, value in sorted(record["applied"].items())
+        ],
+        "baselines": [
+            [_b64(key), _b64(exp_base), _b64(work_base)]
+            for key, (exp_base, work_base) in sorted(record["baselines"].items())
+        ],
+    }
+
+
+def _encode_round_record(record: dict) -> bytes:
+    return json.dumps(_round_record_to_json(record), ensure_ascii=False).encode("utf-8")
+
+
+def _decode_round_record(doc: dict) -> Optional[dict]:
+    try:
+        branch = doc["branch"]
+        pid = doc["id"]
+        round_no = int(doc["round"])
+        proposal = {}
+        for k, branch_value, work_value in doc.get("proposal", []):
+            proposal[_unb64(k)] = (_unb64(branch_value), _unb64(work_value))
+        choices = {_unb64(k): v for k, v in doc.get("choices", {}).items()}
+        applied = {}
+        for k, v in doc.get("applied", []):
+            applied[_unb64(k)] = _unb64(v)
+        baselines = {}
+        for k, e, w in doc.get("baselines", []):
+            baselines[_unb64(k)] = (_unb64(e), _unb64(w))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(branch, str) or not isinstance(pid, str):
+        return None
+    return {
+        "branch": branch,
+        "id": pid,
+        "round": round_no,
+        "proposal": proposal,
+        "choices": choices,
+        "applied": applied,
+        "baselines": baselines,
+    }
+
+
+def _encode_ledger_snapshot(ledger: Dict[str, _BranchPublishState]) -> bytes:
+    doc = {"type": "ledger", "branches": {}}
+    for name in sorted(ledger):
+        state = ledger[name]
+        doc["branches"][name] = {
+            "round": state.round,
+            "baselines": [
+                [_b64(key), _b64(exp_base), _b64(work_base)]
+                for key, (exp_base, work_base) in sorted(state.baselines.items())
+            ],
+            "ids": {
+                pid: _round_record_to_json(record)
+                for pid, record in sorted(state.ids.items())
+            },
+        }
+    return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+
+def _decode_ledger_snapshot(doc: dict) -> Dict[str, _BranchPublishState]:
+    ledger: Dict[str, _BranchPublishState] = {}
+    branches = doc.get("branches")
+    if not isinstance(branches, dict):
+        return ledger
+    for name, payload in branches.items():
+        if not isinstance(name, str) or not isinstance(payload, dict):
+            continue
+        state = _BranchPublishState()
+        try:
+            state.round = int(payload.get("round", 0))
+        except (TypeError, ValueError):
+            state.round = 0
+        for item in payload.get("baselines", []):
+            try:
+                key = _unb64(item[0])
+                state.baselines[key] = (_unb64(item[1]), _unb64(item[2]))
+            except (TypeError, ValueError, IndexError):
+                continue
+        ids = payload.get("ids", {})
+        if isinstance(ids, dict):
+            for _pid, record_doc in ids.items():
+                record = _decode_round_record(record_doc)
+                if record is not None:
+                    state.ids[record["id"]] = record
+        ledger[name] = state
+    return ledger
+
+
+def _result_from_record(record: dict) -> PublishResult:
+    return PublishResult(
+        branch=record["branch"],
+        publish_id=record["id"],
+        round=record["round"],
+        applied=dict(record["applied"]),
+        choices=dict(record["choices"]),
+    )
+
+
+def _normalize_choices(choices: object, preview: "PublishPreview") -> Dict[bytes, str]:
+    """Normalize the caller's adjudication choices to {key: 'theirs'|'ours'}."""
+    if choices is None:
+        return {}
+    if isinstance(choices, str):
+        choice = _normalize_choice(choices)
+        return {
+            key: choice for key, change in preview.changes.items() if change.conflict
+        }
+    if not isinstance(choices, dict):
+        raise TypeError(
+            "choices must be a dict of key -> choice, a single choice "
+            "string applied to every conflict, or None"
+        )
+    normalized: Dict[bytes, str] = {}
+    for key, value in choices.items():
+        _validate_key(key)
+        normalized[key] = _normalize_choice(value)
+    return normalized
+
+
+# ---------------------------------------------------------------------------
+# Process-local registry of open stores
+# ---------------------------------------------------------------------------
+#
+# Publishing needs the working library and the branch in one process.  When
+# a branch was opened without a parent handle (class-style ``open_branch``
+# or by directory), the registry lets it find the already-open working
+# library instead of opening a second handle on the same directory.
+
+_OPEN_STORES_LOCK = threading.Lock()
+_OPEN_STORES: Dict[str, "weakref.ReferenceType[MVCCStore]"] = {}
+
+
+def _register_open_store(store: "MVCCStore") -> None:
+    real = os.path.realpath(str(store.data_dir))
+    with _OPEN_STORES_LOCK:
+        _OPEN_STORES[real] = weakref.ref(store)
+
+
+def _deregister_open_store(store: "MVCCStore") -> None:
+    real = os.path.realpath(str(store.data_dir))
+    with _OPEN_STORES_LOCK:
+        ref = _OPEN_STORES.get(real)
+        if ref is not None and ref() is store:
+            del _OPEN_STORES[real]
+
+
+def _find_open_store(path: os.PathLike) -> "Optional[MVCCStore]":
+    real = os.path.realpath(str(path))
+    with _OPEN_STORES_LOCK:
+        ref = _OPEN_STORES.get(real)
+        store = ref() if ref is not None else None
+        if store is None:
+            _OPEN_STORES.pop(real, None)
+    if store is not None and not store._closed:
+        return store
+    return None
 
 
 @dataclass
@@ -629,13 +1081,27 @@ class MVCCStore:
                 for p in external_layers
             ]
 
+        # Branch-publish state.  ``_publish_ledger`` maps branch name to its
+        # durable ledger (round counter, per-key baselines, id results); it
+        # is rebuilt from PUBLISH frames during recovery and carried through
+        # merges as snapshot frames inside layer files.  ``_creation_cache``
+        # is this branch's immutable fork-point key space, computed lazily
+        # from the shared base layers.  ``_parent``/``_parent_dir`` link a
+        # branch handle to its working library for publish operations.
+        self._publish_ledger: Dict[str, _BranchPublishState] = {}
+        self._creation_cache: Optional[Dict[bytes, bytes]] = None
+        self._parent: Optional["MVCCStore"] = None
+        self._parent_dir: Optional[str] = None
+        self._owns_parent = False
+        self._resolved_branches: Dict[str, "MVCCStore"] = {}
+        self._owned_resolved: Set[str] = set()
+
         self._recover()
         self._wal_file = open(self._wal_path, "ab")
+        _register_open_store(self)
 
     @staticmethod
     def _make_txn_set():
-        import weakref
-
         return weakref.WeakSet()
 
     # -- open/close --------------------------------------------------------
@@ -659,6 +1125,8 @@ class MVCCStore:
         return cls(data_dir, external_layers=external_layers)
 
     def close(self) -> None:
+        owned_branches: List["MVCCStore"] = []
+        owned_parent: "Optional[MVCCStore]" = None
         with self._lock:
             if self._closed:
                 return
@@ -668,6 +1136,25 @@ class MVCCStore:
                 self._wal_file.close()
                 self._wal_file = None
             self._closed = True
+            _deregister_open_store(self)
+            # Branch handles this store opened implicitly for name-based
+            # publish operations; user-held handles are untouched.
+            for name in list(self._owned_resolved):
+                handle = self._resolved_branches.pop(name, None)
+                if handle is not None:
+                    owned_branches.append(handle)
+            self._owned_resolved.clear()
+            if self._owns_parent:
+                owned_parent = self._parent
+            self._parent = None
+        # Close implicitly opened handles after releasing our lock: lock
+        # ordering (working library before branch) can never deadlock with
+        # an in-flight publish.
+        for handle in owned_branches:
+            if not handle._closed:
+                handle.close()
+        if owned_parent is not None and not owned_parent._closed:
+            owned_parent.close()
 
     def __enter__(self) -> "MVCCStore":
         return self
@@ -732,6 +1219,7 @@ class MVCCStore:
             branch_dir = _resolve_branch_dir(parent_dir, record)
             store = MVCCStore(branch_dir)
             store._branch_name = bname
+            store._parent_dir = str(parent_dir)
             return store
 
         store = self
@@ -746,6 +1234,8 @@ class MVCCStore:
         branch_dir = _resolve_branch_dir(store.data_dir, record)
         branch = MVCCStore(branch_dir)
         branch._branch_name = bname
+        branch._parent = store
+        branch._parent_dir = str(store.data_dir)
         return branch
 
     # Natural aliases for reopen/use-by-name.
@@ -814,6 +1304,8 @@ class MVCCStore:
                 branch_dir = _resolve_branch_dir(self.data_dir, record)
                 store = MVCCStore(branch_dir)
                 store._branch_name = name
+                store._parent = self
+                store._parent_dir = str(self.data_dir)
                 return store
 
             fork_seq = self._seq
@@ -909,6 +1401,8 @@ class MVCCStore:
 
             store = MVCCStore(branch_dir)
             store._branch_name = name
+            store._parent = self
+            store._parent_dir = str(self.data_dir)
             return store
 
     # Natural alias for the fork-style spelling.
@@ -965,7 +1459,7 @@ class MVCCStore:
         manifest = self._read_manifest()
         wal_path = self._wal_path
         base_seq = 0
-        layer_files: List[Tuple[Path, int]] = []  # (path, seq-for-completeness)
+        layer_files: List[Tuple[Path, int, bool]] = []  # (path, seq, is_base_ref)
         live_layer_names: Set[str] = set()
 
         if manifest is not None:
@@ -973,13 +1467,15 @@ class MVCCStore:
             manifest_wal = manifest.get("wal", WAL_NAME)
 
             # External/fork base layers first: they are the frozen point in
-            # time the branch was opened from.
+            # time the branch was opened from.  They are borrowed data: any
+            # PUBLISH frames inside them belong to the *parent's* ledger and
+            # are skipped here.
             for ref in manifest.get("base_refs", []) or []:
                 ref_path = Path(ref["path"])
                 if not ref_path.is_absolute():
                     ref_path = (self.data_dir / ref_path).resolve()
                 if ref_path.exists():
-                    layer_files.append((ref_path, int(ref.get("seq", base_seq))))
+                    layer_files.append((ref_path, int(ref.get("seq", base_seq)), True))
                     self._base_refs.append(
                         {"path": str(ref_path), "seq": int(ref.get("seq", base_seq))}
                     )
@@ -990,14 +1486,14 @@ class MVCCStore:
                 for name in names:
                     candidate = self.data_dir / name
                     if candidate.exists():
-                        layer_files.append((candidate, base_seq))
+                        layer_files.append((candidate, base_seq, False))
                         live_layer_names.add(candidate.name)
                         self._layers.append(candidate.name)
             else:
                 snap_name = manifest["snapshot"]
                 candidate = self.data_dir / snap_name
                 if candidate.exists() and self._snapshot_is_complete(candidate):
-                    layer_files.append((candidate, base_seq))
+                    layer_files.append((candidate, base_seq, False))
                     live_layer_names.add(candidate.name)
                     self._layers.append(candidate.name)
                     wal_path = self.data_dir / manifest_wal
@@ -1010,11 +1506,11 @@ class MVCCStore:
         # Constructor-supplied external layers (name-based open path).
         for ref in self._base_refs:
             p = Path(ref["path"])
-            if p.exists() and not any(lp == p for lp, _ in layer_files):
-                layer_files.insert(0, (p, int(ref.get("seq", 0))))
+            if p.exists() and not any(lp == p for lp, _, _ in layer_files):
+                layer_files.insert(0, (p, int(ref.get("seq", 0)), True))
 
-        for layer_path, _seq in layer_files:
-            self._apply_snapshot_file(layer_path)
+        for layer_path, _seq, is_base_ref in layer_files:
+            self._apply_snapshot_file(layer_path, include_publish=not is_base_ref)
 
         # Crash window between renaming the old WAL aside and installing the
         # rotated one: the manifest-named WAL may be missing while
@@ -1045,8 +1541,11 @@ class MVCCStore:
                     os.fsync(f.fileno())
 
         self._compacted_seq = base_seq
+        # ``self._seq`` already reflects every applied entry, including
+        # publish-only batches that touch no key and therefore leave no
+        # trace in ``_touch``.
         self._seq = max(
-            [base_seq] + [seq for seq in self._touch.values()], default=0
+            [base_seq, self._seq] + [seq for seq in self._touch.values()], default=0
         )
 
         # Remove stale temp files and layer/snapshot files the manifest does
@@ -1088,18 +1587,26 @@ class MVCCStore:
             for kind, key, value in batch:
                 self._apply_entry(seq, kind, key, value)
 
-    def _apply_snapshot_file(self, path: Path) -> None:
+    def _apply_snapshot_file(self, path: Path, include_publish: bool = True) -> None:
         """Replay a compacted snapshot.
 
         Snapshot files hold raw version frames (no COMMIT boundary; the
         SNAP_END marker proves completeness) ordered by key, so each frame
-        is applied directly in sequence order.
+        is applied directly in sequence order.  PUBLISH frames carry the
+        store's own publish-ledger snapshot; they are ignored when the file
+        is a borrowed fork base owned by a parent library.
         """
         for kind, seq, key, value in _iter_frames(path):
             if kind in (FRAME_PUT, FRAME_DEL):
                 self._apply_entry(seq, kind, key, value)
+            elif kind == FRAME_PUBLISH and include_publish:
+                self._apply_entry(seq, kind, key, value)
 
     def _apply_entry(self, seq: int, kind: int, key: bytes, value: bytes) -> None:
+        if kind == FRAME_PUBLISH:
+            self._apply_publish_frame(key, value)
+            self._seq = max(self._seq, seq)
+            return
         chain = self._chains.get(key)
         if chain is None:
             chain = _Chain()
@@ -1109,6 +1616,40 @@ class MVCCStore:
             chain.entries.append((seq, kind, value))
         self._touch[key] = seq
         self._seq = max(self._seq, seq)
+
+    # -- publish ledger ------------------------------------------------------
+
+    def _apply_publish_frame(self, key: bytes, value: bytes) -> None:
+        """Apply one PUBLISH frame from a WAL batch or a layer file."""
+        try:
+            doc = json.loads(value.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(doc, dict):
+            return
+        doc_type = doc.get("type")
+        if doc_type == "ledger":
+            # A full snapshot of the ledger at a merge watermark; layers
+            # are applied oldest-first, so later snapshots replace earlier.
+            self._publish_ledger = _decode_ledger_snapshot(doc)
+        elif doc_type == "round":
+            record = _decode_round_record(doc)
+            if record is not None:
+                self._apply_publish_record(record)
+
+    def _apply_publish_record(self, record: dict) -> None:
+        """Fold one adjudicated round into the ledger (idempotent)."""
+        state = self._publish_ledger.get(record["branch"])
+        if state is None:
+            state = _BranchPublishState()
+            self._publish_ledger[record["branch"]] = state
+        if record["id"] in state.ids:
+            # Duplicate delivery (e.g. a publish that committed while a
+            # merge was rotating the WAL is replayed from the tail).
+            return
+        state.baselines.update(record["baselines"])
+        state.ids[record["id"]] = record
+        state.round = max(state.round, record["round"])
 
     # -- transactions ------------------------------------------------------
 
@@ -1223,6 +1764,381 @@ class MVCCStore:
                 txn.abort()
                 raise
 
+    # -- branch publishing ---------------------------------------------------
+
+    def preview_publish(self, branch: "Optional[MVCCStore | str]" = None) -> "PublishPreview":
+        """Compute the publish round a named branch would publish now.
+
+        Called on a working library as ``work.preview_publish(branch)``
+        (handle or name), or on a branch handle as
+        ``branch.preview_publish()``.  The preview lists every binary key
+        with a net experiment-side change against the round baselines (the
+        branch-creation values for the first round), the current value on
+        both sides, and which of those keys are conflicts -- keys where the
+        working library also moved away from its baseline *and* the two
+        current values differ.  Adds, replacements and deletions all
+        participate; a missing key and a present key are different states.
+        """
+        if branch is None:
+            parent = self._require_parent_store()
+            return parent.preview_publish(self)
+        with self._lock:
+            self._check_open()
+            branch_store = self._coerce_branch_ref(branch)
+            name = self._verify_branch_membership(branch_store)
+            # The fork-point key space is immutable; warm the cache before
+            # taking the branch lock so the scan never blocks commits.
+            branch_store._creation_state()
+            with branch_store._lock:
+                changes, base_round = self._compute_preview_locked(branch_store, name)
+            return PublishPreview(
+                branch=name,
+                base_round=base_round,
+                changes=changes,
+                _branch_store=branch_store,
+                _parent_dir=os.path.realpath(str(self.data_dir)),
+            )
+
+    def commit_publish(
+        self,
+        preview: "PublishPreview | dict",
+        publish_id: object,
+        choices: object = None,
+        branch: "Optional[MVCCStore]" = None,
+    ) -> PublishResult:
+        """Adjudicate and atomically publish one previewed round.
+
+        ``publish_id`` is the caller-chosen publish number; ``choices``
+        maps every conflicting key to ``"theirs"`` (adopt the experiment
+        value) or ``"ours"`` (keep the working value), or is a single such
+        string applied to all conflicts.  Non-conflicting keys adopt the
+        experiment value.
+
+        The whole round is rejected with :class:`PublishStale` -- and may be
+        re-previewed -- if the experiment side's pending key set or values
+        changed since the preview, if any previewed working-library value
+        changed, or if the branch already has a newer successful round.
+        Writes to keys outside the preview never block a publish.
+
+        A successful publish number is idempotent: resubmitting the same
+        proposal with the same choices returns the original result (even
+        after a restart) and changes nothing; the same number with a
+        different proposal or different choices raises
+        :class:`PublishIdConflict`.
+        """
+        pid = validate_publish_id(publish_id)
+        if isinstance(preview, dict):
+            preview = PublishPreview.from_dict(preview)
+        if not isinstance(preview, PublishPreview):
+            raise TypeError("preview must be a PublishPreview")
+        norm_choices = _normalize_choices(choices, preview)
+        conflict_keys = {
+            key for key, change in preview.changes.items() if change.conflict
+        }
+        if set(norm_choices) != conflict_keys:
+            missing = sorted(conflict_keys - set(norm_choices))
+            extra = sorted(set(norm_choices) - conflict_keys)
+            raise PublishError(
+                f"choices must cover exactly the preview's conflicts; "
+                f"missing={missing!r} unexpected={extra!r}"
+            )
+        proposal = preview._proposal()
+        with self._lock:
+            self._check_open()
+            if preview._parent_dir and preview._parent_dir != os.path.realpath(
+                str(self.data_dir)
+            ):
+                raise PublishError(
+                    "preview belongs to a different working library"
+                )
+            state = self._publish_ledger.get(preview.branch)
+            if state is not None and pid in state.ids:
+                record = state.ids[pid]
+                if record["proposal"] == proposal and record["choices"] == norm_choices:
+                    # Idempotent resend: return the original result and
+                    # leave every later write and publish untouched.
+                    return _result_from_record(record)
+                raise PublishIdConflict(
+                    f"publish id {pid!r} was already used for a different "
+                    f"proposal or different choices on branch {preview.branch!r}"
+                )
+            base_round = state.round if state is not None else 0
+            if base_round != preview.base_round:
+                raise PublishStale(
+                    f"branch {preview.branch!r} already published round "
+                    f"{base_round}; preview again"
+                )
+            branch_store = branch if branch is not None else preview._branch_store
+            if branch_store is None or branch_store._closed:
+                branch_store = self._resolve_branch(preview.branch)
+            else:
+                branch_name, _ = branch_store._branch_identity()
+                if branch_name != preview.branch:
+                    raise PublishError(
+                        f"preview is for branch {preview.branch!r}, not "
+                        f"{branch_name!r}"
+                    )
+            with branch_store._lock:
+                changes, _ = self._compute_preview_locked(branch_store, preview.branch)
+                current = {
+                    key: (change.branch_value, change.work_value)
+                    for key, change in changes.items()
+                }
+                if current != proposal:
+                    raise PublishStale(
+                        "branch or working library changed since the preview; "
+                        "preview again"
+                    )
+
+                commit_seq = self._seq + 1
+                data_frames: List[Tuple[int, bytes, bytes]] = []
+                applied: Dict[bytes, Optional[bytes]] = {}
+                new_baselines: Dict[bytes, Tuple[Optional[bytes], Optional[bytes]]] = {}
+                for key in sorted(changes):
+                    change = changes[key]
+                    if change.conflict and norm_choices[key] == PUBLISH_OURS:
+                        # Keep the working value: no write, but the key is
+                        # still adjudicated by this round.
+                        result_value = change.work_value
+                    else:
+                        # Adopt the experiment value (the default for every
+                        # non-conflicting key).
+                        result_value = change.branch_value
+                        if change.branch_value != change.work_value:
+                            if change.branch_value is None:
+                                data_frames.append((FRAME_DEL, key, b""))
+                            else:
+                                data_frames.append((FRAME_PUT, key, change.branch_value))
+                    applied[key] = result_value
+                    new_baselines[key] = (change.branch_value, result_value)
+                record = {
+                    "branch": preview.branch,
+                    "id": pid,
+                    "round": base_round + 1,
+                    "proposal": proposal,
+                    "choices": norm_choices,
+                    "applied": applied,
+                    "baselines": new_baselines,
+                }
+                frames = [
+                    _pack_frame(kind, commit_seq, key, value)
+                    for kind, key, value in data_frames
+                ]
+                frames.append(
+                    _pack_frame(
+                        FRAME_PUBLISH,
+                        commit_seq,
+                        preview.branch.encode("utf-8"),
+                        _encode_round_record(record),
+                    )
+                )
+                frames.append(_pack_frame(FRAME_COMMIT, commit_seq))
+
+                # One durable batch: adopted data, next-round baselines and
+                # the publish-id result always recover together.
+                self._wal_file.write(b"".join(frames))
+                self._wal_file.flush()
+                os.fsync(self._wal_file.fileno())
+                self._crash_publish_hook("after_wal")
+
+                for kind, key, value in data_frames:
+                    self._apply_entry(commit_seq, kind, key, value)
+                self._apply_publish_record(record)
+                self._seq = commit_seq
+                self._crash_publish_hook("after_apply")
+                return _result_from_record(record)
+
+    def publish(self, *args, choices: object = None, preview: "Optional[PublishPreview]" = None) -> PublishResult:
+        """Preview and commit a publish round in one call.
+
+        Branch style: ``branch.publish(publish_id, choices=...)``.
+        Working-library style: ``work.publish(branch, publish_id, ...)``.
+        Pass ``preview=`` to commit a previously computed preview instead.
+        """
+        if len(args) >= 2:
+            branch_ref, publish_id = args[0], args[1]
+            if preview is None:
+                preview = self.preview_publish(branch_ref)
+            return self.commit_publish(preview, publish_id, choices)
+        if len(args) == 1:
+            parent = self._require_parent_store()
+            if preview is None:
+                preview = parent.preview_publish(self)
+            return parent.commit_publish(preview, args[0], choices, branch=self)
+        raise TypeError(
+            "publish expects (publish_id) on a branch handle or "
+            "(branch, publish_id) on a working library"
+        )
+
+    # Natural aliases for the publish entry points.
+    publish_branch = publish
+    preview_round = preview_publish
+    plan_publish = preview_publish
+
+    def _compute_preview_locked(
+        self, branch_store: "MVCCStore", name: str
+    ) -> Tuple[Dict[bytes, PublishChange], int]:
+        """Preview computation; caller holds both stores' locks."""
+        state = self._publish_ledger.get(name)
+        baselines = state.baselines if state is not None else {}
+        base_round = state.round if state is not None else 0
+        creation = branch_store._creation_state()
+        candidates = set(creation) | set(baselines)
+        for key, chain in branch_store._chains.items():
+            if chain.visible_at(branch_store._seq) is not None:
+                candidates.add(key)
+        changes: Dict[bytes, PublishChange] = {}
+        for key in sorted(candidates):
+            if key in baselines:
+                exp_base, work_base = baselines[key]
+            else:
+                exp_base = work_base = creation.get(key)
+            branch_value = branch_store._snapshot_read(key, branch_store._seq)
+            if branch_value == exp_base:
+                continue  # no net experiment-side change
+            work_value = self._snapshot_read(key, self._seq)
+            conflict = work_value != work_base and work_value != branch_value
+            changes[key] = PublishChange(
+                key=key,
+                branch_baseline=exp_base,
+                work_baseline=work_base,
+                branch_value=branch_value,
+                work_value=work_value,
+                conflict=conflict,
+            )
+        return changes, base_round
+
+    def _creation_state(self) -> Dict[bytes, bytes]:
+        """This branch's fork-point key space, from its immutable base layers."""
+        if self._creation_cache is not None:
+            return self._creation_cache
+        state: Dict[bytes, bytes] = {}
+        for ref in self._base_refs:
+            path = Path(ref["path"])
+            for kind, _seq, key, value in _iter_frames(path):
+                if kind == FRAME_PUT:
+                    state[key] = value
+                elif kind == FRAME_DEL:
+                    state.pop(key, None)
+                elif kind == FRAME_SNAP_END:
+                    break
+        self._creation_cache = state
+        return state
+
+    def _branch_identity(self) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve (name, parent dir) for a branch store, if it is one."""
+        name = self._branch_name
+        parent_dir = self._parent_dir
+        if name is None or parent_dir is None:
+            marker = _read_json_quiet(self.data_dir / BRANCH_MARKER_NAME)
+            if marker:
+                name = name or marker.get("name")
+                parent_dir = parent_dir or marker.get("parent")
+        if name is None or parent_dir is None:
+            manifest = self._read_manifest() or {}
+            info = manifest.get("branch") or {}
+            name = name or info.get("name")
+            parent_dir = parent_dir or info.get("parent")
+        if name:
+            self._branch_name = name
+        if parent_dir:
+            self._parent_dir = parent_dir
+        return name, parent_dir
+
+    def _require_parent_store(self) -> "MVCCStore":
+        """The working library this branch publishes to (same process)."""
+        self._check_open()
+        parent = self._parent
+        if parent is not None and not parent._closed:
+            if self._owns_parent:
+                # If the caller opened their own handle on the working
+                # library meanwhile, switch to it and drop the implicit
+                # one, so one directory never has two writers.
+                _, parent_dir = self._branch_identity()
+                existing = _find_open_store(parent_dir) if parent_dir else None
+                if existing is not None and existing is not parent:
+                    parent.close()
+                    self._parent = existing
+                    self._owns_parent = False
+                    return existing
+            return parent
+        name, parent_dir = self._branch_identity()
+        if name is None or parent_dir is None:
+            raise PublishError(
+                f"store at {self.data_dir} is not a named branch; open it "
+                "through its working library to publish"
+            )
+        existing = _find_open_store(parent_dir)
+        if existing is not None:
+            self._parent = existing
+            self._owns_parent = False
+            return existing
+        parent = MVCCStore.open(parent_dir)
+        if name not in _read_branch_registry(parent.data_dir):
+            parent.close()
+            raise PublishError(
+                f"branch {name!r} is not registered in {parent_dir}"
+            )
+        self._parent = parent
+        self._owns_parent = True
+        return parent
+
+    def _coerce_branch_ref(self, branch: "MVCCStore | str") -> "MVCCStore":
+        if isinstance(branch, MVCCStore):
+            return branch
+        if isinstance(branch, str):
+            return self._resolve_branch(branch)
+        raise TypeError("branch must be an MVCCStore handle or a branch name")
+
+    def _verify_branch_membership(self, branch_store: "MVCCStore") -> str:
+        name, parent_dir = branch_store._branch_identity()
+        if name is None:
+            raise PublishError(
+                f"store at {branch_store.data_dir} is not a named branch"
+            )
+        if parent_dir is not None and os.path.realpath(parent_dir) != os.path.realpath(
+            str(self.data_dir)
+        ):
+            raise PublishError(
+                f"branch {name!r} was not derived from this working library"
+            )
+        if name not in _read_branch_registry(self.data_dir):
+            raise BranchNotFound(f"no branch named {name!r} in {self.data_dir}")
+        return name
+
+    def _resolve_branch(self, name: str) -> "MVCCStore":
+        """Find or open the named branch, reusing handles in this process."""
+        name = validate_branch_name(name)
+        cached = self._resolved_branches.get(name)
+        if cached is not None and not cached._closed:
+            return cached
+        record = _read_branch_registry(self.data_dir).get(name)
+        if record is None:
+            raise BranchNotFound(f"no branch named {name!r} in {self.data_dir}")
+        branch_dir = _resolve_branch_dir(self.data_dir, record)
+        existing = _find_open_store(str(branch_dir))
+        if existing is not None:
+            self._resolved_branches[name] = existing
+            return existing
+        store = MVCCStore(branch_dir)
+        store._branch_name = name
+        store._parent = self
+        store._parent_dir = str(self.data_dir)
+        self._resolved_branches[name] = store
+        self._owned_resolved.add(name)
+        return store
+
+    def _crash_publish_hook(self, point: str) -> None:
+        """Test-only abrupt-exit hook driven by IGNISDB_CRASH_PUBLISH.
+
+        * ``after_wal``: the round's batch is fully flushed but the caller
+          was never answered;
+        * ``after_apply``: the round is durable and applied in memory.
+        """
+        wanted = os.environ.get(PUBLISH_CRASH_ENV)
+        if wanted == point:
+            os._exit(94)
+
     # -- merge / compaction ------------------------------------------------
 
     def merge(self) -> None:
@@ -1260,6 +2176,16 @@ class MVCCStore:
             wal_offset = os.fstat(self._wal_file.fileno()).st_size
             new_seq = head_seq + 1  # layer identity; no data uses it
 
+            # The publish ledger rides inside the layer file as one PUBLISH
+            # frame so it survives WAL rotation.  Serialized now, under the
+            # lock; rounds published during the file I/O below travel in the
+            # WAL tail instead and are replayed on top of this snapshot.
+            ledger_blob = (
+                _encode_ledger_snapshot(self._publish_ledger)
+                if self._publish_ledger
+                else None
+            )
+
             # A store with no local layer and no external fork base has all
             # of its state in the WAL: emit one full snapshot.  Otherwise
             # emit a delta of keys touched since the last compaction
@@ -1290,11 +2216,18 @@ class MVCCStore:
                         # (no open view needs the old PUT): persist that
                         # tombstone so the layered stack stays correct.
                         layer_frames[key] = [self._chains[key].entries[-1]]
-                layer_name = (
-                    f"{LAYER_PREFIX}{new_seq:020d}{SNAPSHOT_SUFFIX}"
-                    if layer_frames
-                    else None
-                )
+                candidate = f"{LAYER_PREFIX}{new_seq:020d}{SNAPSHOT_SUFFIX}"
+                if layer_frames:
+                    layer_name = candidate
+                elif ledger_blob is not None and candidate not in self._layers:
+                    # A ledger-only layer so the publish ledger survives WAL
+                    # rotation.  The name is derived from the head sequence,
+                    # which advances with every commit and every publish
+                    # round; if a layer with this name already exists it
+                    # carries exactly this ledger and must not be replaced.
+                    layer_name = candidate
+                else:
+                    layer_name = None
 
             layer_keys = sorted(layer_frames)
             layer_path = self.data_dir / layer_name if layer_name else None
@@ -1312,6 +2245,8 @@ class MVCCStore:
                     for key in layer_keys:
                         for entry_seq, kind, value in layer_frames[key]:
                             f.write(_pack_frame(kind, entry_seq, key, value))
+                    if ledger_blob is not None:
+                        f.write(_pack_frame(FRAME_PUBLISH, head_seq, b"", ledger_blob))
                     f.write(_pack_frame(FRAME_SNAP_END, head_seq))
                     f.flush()
                     os.fsync(f.fileno())
@@ -1555,6 +2490,51 @@ def list_branches(parent: "os.PathLike | MVCCStore") -> List[str]:
     if isinstance(parent, MVCCStore):
         return parent.list_branches()
     return sorted(_read_branch_registry(Path(parent)).keys())
+
+
+def preview_publish(
+    parent: "os.PathLike | MVCCStore", branch: "str | MVCCStore"
+) -> "PublishPreview":
+    """Preview the publish round a named branch would publish now."""
+    if isinstance(parent, MVCCStore):
+        return parent.preview_publish(branch)
+    existing = _find_open_store(parent)
+    if existing is not None:
+        return existing.preview_publish(branch)
+    with MVCCStore.open(parent) as db:
+        return db.preview_publish(branch)
+
+
+def commit_publish(
+    parent: "os.PathLike | MVCCStore",
+    preview: "PublishPreview | dict",
+    publish_id: object,
+    choices: object = None,
+) -> "PublishResult":
+    """Adjudicate and atomically publish one previewed round."""
+    if isinstance(parent, MVCCStore):
+        return parent.commit_publish(preview, publish_id, choices)
+    existing = _find_open_store(parent)
+    if existing is not None:
+        return existing.commit_publish(preview, publish_id, choices)
+    with MVCCStore.open(parent) as db:
+        return db.commit_publish(preview, publish_id, choices)
+
+
+def publish(
+    parent: "os.PathLike | MVCCStore",
+    branch: "str | MVCCStore",
+    publish_id: object,
+    choices: object = None,
+) -> "PublishResult":
+    """Preview and commit a branch publish round in one call."""
+    if isinstance(parent, MVCCStore):
+        return parent.publish(branch, publish_id, choices=choices)
+    existing = _find_open_store(parent)
+    if existing is not None:
+        return existing.publish(branch, publish_id, choices=choices)
+    with MVCCStore.open(parent) as db:
+        return db.publish(branch, publish_id, choices=choices)
 
 
 def allocated_bytes(path: os.PathLike, *, include_deleted_open: bool = True) -> int:
