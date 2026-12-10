@@ -27,15 +27,19 @@ from .txn import (
     PublishPreview,
     PublishResult,
     PublishStale,
+    HandoverError,
+    HandoverRejected,
+    HandoverResult,
     create_branch,
     open_branch,
     list_branches,
     preview_publish,
     commit_publish,
     publish,
+    handover,
 )
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 __all__ = [
     "LSMEngine",
     "DB",
@@ -56,10 +60,14 @@ __all__ = [
     "PublishPreview",
     "PublishResult",
     "PublishStale",
+    "HandoverError",
+    "HandoverRejected",
+    "HandoverResult",
     "create_branch",
     "open_branch",
     "list_branches",
     "preview_publish",
     "commit_publish",
     "publish",
+    "handover",
 ]

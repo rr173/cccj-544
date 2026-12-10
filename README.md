@@ -285,6 +285,71 @@ Guarantees:
   module-level `ignisdb.preview_publish` / `commit_publish` / `publish`
   accept an open store or a directory.
 
+### Handing Parameter Packs Between Branches (v2.4)
+
+When a group of devices moves to another station, their parameter packs
+move with them: a **handover** moves a whole group of binary keys from
+one named branch to another named branch directly derived from the same
+working library — atomically, so the two stations never both find (or
+both lose) a pack, even across a crash.
+
+```python
+from ignisdb import MVCCStore, HandoverRejected
+
+jia = MVCCStore.open('/var/lib/ignisdb/work/branches/jia')  # the source station
+yi  = MVCCStore.open('/var/lib/ignisdb/work/branches/yi')   # the receiving station
+
+packs = [b'device:17:pack', b'device:18:pack', b'device:19:pack']
+try:
+    result = jia.handover(yi, packs)     # one atomic group, work library untouched
+except HandoverRejected:
+    pass                                 # nothing moved, on either side
+
+assert yi.get(b'device:17:pack') is not None  # the whole group, original values
+assert jia.get(b'device:17:pack') is None     # the source no longer finds them
+```
+
+Guarantees:
+
+- **All-or-nothing validation**: the whole group is judged against the
+  committed data of both branches at the moment the handover takes
+  effect.  If the source is missing any key, or the target already holds
+  any of them, the entire group is refused with `HandoverRejected` and
+  both sides are left exactly as they were.
+- **The working library does not participate**: its data is untouched,
+  and no working-library handle is needed — the two branch handles are
+  enough.  Entry points: `source.handover(target, keys)` (handle or
+  name), `target.handover_from(source, keys)`,
+  `work.handover_between('jia', 'yi', keys)`, and module-level
+  `ignisdb.handover(jia, yi, keys)` /
+  `ignisdb.handover(work_dir, 'jia', 'yi', keys)`.
+- **Serializable under concurrency**: opposite-direction handovers over
+  the same keys simply serialize — the result always equals some order
+  of the two complete requests.  A handover counts as a write on the
+  moved keys for open transactions (first-committer-wins), while
+  non-conflicting transactions and merges of either branch proceed.
+- **Crash atomicity**: the handover's commit record lives in a shared
+  coordinator log (`handover.log` next to the working library); once it
+  is durable the handover is irrevocable, and each branch then carries
+  its own part in its own WAL batch.  A confirmed handover survives any
+  exit; a half-written one uniformly never happened on both sides; a
+  torn final ordinary transaction is excluded as a whole.
+- **Independent, staggered recovery**: after downtime the two stations
+  may come online one at a time.  Opening just one branch — by name or
+  by directory — rolls its own side of any durable handover forward, and
+  the branch can immediately serve reads, accept new commits and merge,
+  without the other branch (or the working library) being opened.  The
+  next start sees the same round's result on the other side, and
+  handovers can continue.
+- **Views and merges**: read transactions opened before a handover keep
+  their values, transactions opened after the confirmation see the
+  result — even when both views straddle the same merge.  The
+  applied-handover ledger rides merge layers, so merges and restarts
+  never re-apply or forget a handover.
+
+`HandoverError` is the base of `HandoverRejected`; a `HandoverResult`
+carries `source`, `target`, `handover_id` and the `moved` key/value map.
+
 ### Installation
 
 ```bash
@@ -543,6 +608,12 @@ db = await DB.open(
 
 ## Version History
 
+- **v2.4** — Branch handover: atomic, crash-safe moves of a whole binary
+  key group between two named branches of the same working library, with
+  all-or-nothing validation against both sides' committed data,
+  serializable opposite-direction handovers, a shared coordinator log as
+  the commit point, per-branch WAL batches and independent staggered
+  recovery of the two stations
 - **v2.3** — Branch publishing: preview and adjudicated, atomic publish
   rounds from a directly derived named branch into its working library,
   with per-key baselines, conflict choices, idempotent publish numbers
