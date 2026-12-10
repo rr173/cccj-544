@@ -129,6 +129,94 @@ Guarantees:
   while retaining every value an open read view can still see, rotates the
   WAL atomically via a manifest, and survives crashes at every step.
 
+### Named Branches (v2.2)
+
+A working library can fork **named branches** at the current committed
+point.  Each branch is a fully independent `MVCCStore`: its own binary
+key/value API, snapshot transactions, savepoints, WAL, layers, merge and
+first-committer-wins conflict set — conflicts are only ever triggered by
+writes inside that same library.
+
+```python
+from ignisdb import MVCCStore
+
+work = MVCCStore.open('/var/lib/ignisdb/work')
+work.put(b'sample_rate', b'25600')          # low-frequency commit point
+work.put(b'latent_pack', b'...')            # committed but never read yet
+
+reader = work.begin()                         # keeps seeing the low values
+assert reader.get(b'sample_rate') == b'25600'
+
+jia = work.create_branch('jia')              # 甲: pinned to the low point
+assert jia.get(b'sample_rate') == b'25600'
+assert jia.get(b'latent_pack') == b'...'      # whole key space at fork time,
+                                             # including keys read for the
+                                             # first time only afterwards
+
+work.put(b'sample_rate', b'51200')           # raise the sampling frequency
+yi = work.create_branch('yi')                # 乙: pinned to the high point
+assert yi.get(b'sample_rate') == b'51200'
+assert jia.get(b'sample_rate') == b'25600'  # 甲 is unaffected by the raise
+assert reader.get(b'sample_rate') == b'25600'
+
+jia.delete(b'filter_cutoff')                 # 甲 drops a parameter
+jia.put(b'sample_rate', b'12800')
+yi.put(b'sample_rate', b'102400')            # 乙 writes its own value
+# the working library never changes because of branch writes
+assert work.get(b'sample_rate') == b'51200'
+```
+
+After the process exits, reopen the working library and reopen a branch
+**by name** to keep writing inside that exact old parameter set:
+
+```python
+work = MVCCStore.open('/var/lib/ignisdb/work')
+print(work.list_branches())                  # ['jia', 'yi']
+jia = work.open_branch('jia')                # instance style
+yi  = MVCCStore.open_branch('/var/lib/ignisdb/work', 'yi')  # directory style
+jia.put(b'sample_rate', b'9600')
+jia.merge()                                  # branches merge independently
+jia.close(); yi.close(); work.close()
+
+# A branch directory is itself a normal store and can be opened directly:
+again = MVCCStore.open('/var/lib/ignisdb/work/branches/jia')
+```
+
+Design and guarantees:
+
+- **Point-in-time coverage of the whole key space**: the fork base contains
+  every committed key at creation, including keys first read much later.
+  When the fork point is already compacted, the branch references the
+  parent's immutable layer files in place (copy-on-write sharing, no bulk
+  copy); otherwise a compacted fork snapshot is materialised under
+  `forks/`.  Later parent commits and merges never modify a frozen base.
+- **Small disk footprint for parameter experiments**: merges write delta
+  layers containing only touched keys (with explicit tombstones), so three
+  libraries that each replace four 256 KiB packs and merge once grow by
+  only the new payload (~3 MiB for the twelve new packs plus overhead),
+  comfortably inside an 8 MiB budget over a 128×256 KiB organised baseline.
+  All three libraries must live on the same local Linux filesystem.
+- **Crash publication**: the branch directory and manifest are fsynced
+  before `branches.json` is replaced atomically.  A `create_branch` whose
+  reply was lost therefore either finds the complete branch under the name
+  or finds no such name — never a half-open branch.
+- **Recovery parity**: every library keeps its own checksummed batch WAL;
+  a torn final batch is ignored (and its tail repaired on reopen), every
+  batch that received success is retained, and a fully flushed batch whose
+  confirmation was lost applies as a whole.  Branches survive merge and
+  crash recovery with their own commits intact, and any library may merge
+  while the others keep committing.
+
+Other entry points: `MVCCStore.create_branch(path, name)`,
+`ignisdb.create_branch(parent, name)`, `ignisdb.open_branch(parent, name)`,
+`ignisdb.list_branches(parent)`, the `work.branches` mapping view
+(`'jia' in work.branches`, `work.branches['jia']`, `list(work.branches)`),
+the tolerant get-or-create `work.branch('jia')` (class style
+`MVCCStore.branch(path, name)`), strict reopen aliases
+`get_branch`/`reopen_branch`/`load_branch`, and creation aliases
+`fork`/`new_branch`.  Errors are `BranchNotFound` and the `BranchError`
+family (`BranchExists`).
+
 ### Installation
 
 ```bash
@@ -387,6 +475,11 @@ db = await DB.open(
 
 ## Version History
 
+- **v2.2** — Named branches: crash-atomic creation and name-based reopen of
+  independent `MVCCStore` forks pinned to a commit point over the whole key
+  space, copy-on-write immutable layer sharing with delta merges and
+  tombstones, per-library conflict isolation, and the three-library 8 MiB
+  disk-budget scenario
 - **v2.1** — `MVCCStore`: snapshot-isolation transactions, savepoints,
   first-committer-wins conflict detection, crash-safe batch WAL and
   snapshot merge with long-lived read views
